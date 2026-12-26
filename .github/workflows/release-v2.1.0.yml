@@ -1,0 +1,31 @@
+name: Publish MacPad 2.1.0
+on:
+  push:
+    branches: ['release/v2.1.0']
+permissions:
+  contents: write
+jobs:
+  release:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 66382be27823904cd4c2d5cf7d37384aadf1c1f8
+      - run: swift test
+      - run: scripts/bundle.sh 2.1.0
+      - run: scripts/dmg.sh 2.1.0
+      - run: hdiutil verify build/MacPad-2.1.0.dmg
+      - name: Publish tested DMG
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cat > "${RUNNER_TEMP}/macpad-release-notes.md" <<'EOF'
+          ## macOS UI refresh
+
+          - Adaptive glass control panel with rounded buttons and refined brightness and volume sliders.
+          - Updated native settings, Presenter Notes, Mirror, Bolt Run controls, and screen drawing badge.
+          - Keeps the current upstream features, trackpad layout and saved configuration.
+
+          Built from the tested UI refresh commit. Requires macOS 14 or later. The DMG is not Apple-notarized. Presenter Notes may still be visible in full-display screen shares.
+          EOF
+          gh release create v2.1.0 build/MacPad-2.1.0.dmg --target "66382be27823904cd4c2d5cf7d37384aadf1c1f8" --title "MacPad 2.1.0 – macOS UI Refresh" --notes-file "${RUNNER_TEMP}/macpad-release-notes.md"
