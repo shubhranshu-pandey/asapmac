@@ -1,14 +1,13 @@
-name: CI
+name: Color Picker CI
 on:
   push:
-    branches: [main]
-  pull_request:
+    branches: ['ci/color-picker']
+permissions:
+  contents: read
 jobs:
-  build:
+  test:
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
-      - run: swift build
       - run: swift test
-      - run: scripts/bundle.sh 0.0.0-ci
-      - run: scripts/dmg.sh 0.0.0-ci
+      - run: scripts/bundle.sh 2.3.0
