@@ -45,6 +45,7 @@ enum PadScreen: Equatable { case breathing(since: Date), contacts, cards, cardFo
 /// The pad as drawn in Figma, at `Layout.size`: the shelf of features above the outlined trackpad area.
 struct PadView: View {
     var state: PadState
+    @AppStorage("padTheme") private var theme = PadTheme.classic
     @AppStorage("mascot") private var mascot = Mascot.cat
     private static let shape = RoundedRectangle(cornerRadius: 24, style: .continuous)
 
@@ -80,9 +81,9 @@ struct PadView: View {
                     EmptyView()   // drawn by the window, unscaled
                 }
             } else {
-            Self.shape.fill(Color.black.opacity(Store.shared.config.opacity))   // readable on light and dark screens
+            Self.shape.fill(theme.surface.opacity(Store.shared.config.opacity))   // readable on light and dark screens
                 // The outline is the lock state: dashed while the key holds the pad up, solid and lighter once locked.
-                .overlay(Self.shape.strokeBorder(Color(white: state.locked ? 0.58 : 0.4), style: StrokeStyle(lineWidth: 1.5, dash: state.locked ? [] : [6, 5])))
+                .overlay(Self.shape.strokeBorder(theme == .classic ? Color(white: state.locked ? 0.58 : 0.4) : theme.accent.opacity(state.locked ? 0.95 : 0.6), style: StrokeStyle(lineWidth: 1.5, dash: state.locked ? [] : [6, 5])))
                 .accessibilityElement()
                 .accessibilityLabel(state.locked ? "Trackpad, locked" : "Trackpad, unlocked")
                 .frame(width: box.width, height: box.height)
@@ -103,7 +104,7 @@ struct PadView: View {
                 Text(m).font(.title2.bold()).foregroundStyle(.white).position(x: size.width / 2, y: 341)
             }
             if state.pages > 1 { dots(state.pages, state.page) { state.turn($0) }.position(x: size.width / 2, y: 206) }
-            if state.timerMenu { TimerList(state: state).offset(x: -135) }
+            if state.timerMenu { TimerList(state: state, theme: theme).offset(x: -135) }
             }
         }
         .frame(width: size.width, height: size.height)
@@ -111,7 +112,7 @@ struct PadView: View {
 
     private func tiles(shelf: Bool) -> some View {
         ForEach(Array(state.zones.enumerated()).filter { ($0.element.frame.minY < Layout.box.minY) == shelf }, id: \.offset) { i, z in
-            ZoneView(zone: z, active: state.activeZone == i, levels: state.levels, shelf: shelf, clicked: !shelf && state.clicked.map { z.kind == .button($0) } == true)
+            ZoneView(zone: z, active: state.activeZone == i, levels: state.levels, shelf: shelf, clicked: !shelf && state.clicked.map { z.kind == .button($0) } == true, theme: theme)
                 .frame(width: z.frame.width, height: z.frame.height)
                 .opacity(shelf && state.timerMenu && z.kind != .button(.timer) ? 0.5 : 1)
                 .contentShape(Rectangle())
@@ -188,6 +189,7 @@ private struct ScorePill: View {
 /// The lengths to pick from, beside the Timer button.
 struct TimerList: View {
     var state: PadState
+    var theme = PadTheme.classic
 
     var body: some View {
         VStack(spacing: 9) {
@@ -207,7 +209,7 @@ struct TimerList: View {
     private func row(_ choice: TimerChoice, @ViewBuilder label: () -> some View) -> some View {
         Button { state.pick(choice) } label: {
             label().frame(width: 123, height: 32)
-                .background(state.timerChoice == choice ? Color.accentColor.opacity(0.8) : Color.white.opacity(0.15), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                .background(state.timerChoice == choice ? theme.accent.opacity(0.8) : Color.white.opacity(0.15), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
                 .background(.black.opacity(0.4), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
         }
         .buttonStyle(.plain)
@@ -218,7 +220,7 @@ struct TimerList: View {
         let lit = state.timerChoice == choice && !(choice == .start(state.minutes) && Layout.presets.contains(state.minutes))
         return Button { state.pick(choice) } label: {
             label().frame(maxWidth: .infinity).frame(height: 32)
-                .background(lit ? Color.accentColor.opacity(0.8) : Color.white.opacity(0.15))
+                .background(lit ? theme.accent.opacity(0.8) : Color.white.opacity(0.15))
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -234,6 +236,7 @@ struct ZoneView: View {
     let levels: [Dial: Double]
     var shelf = false
     var clicked = false
+    var theme = PadTheme.classic
     @Environment(\.accessibilityReduceMotion) private var still
     // Figma rounds the upper row's tiles more than those inside the pad.
     private var shape: RoundedRectangle { RoundedRectangle(cornerRadius: shelf ? 28 : 16, style: .continuous) }
@@ -241,10 +244,10 @@ struct ZoneView: View {
 
     var body: some View {
         ZStack(alignment: .bottom) {
-            shape.fill(clicked ? Color.accentColor.opacity(0.9) : active ? Color.accentColor.opacity(0.45) : Color.white.opacity(shelf ? 0 : 0.15))
+            shape.fill(clicked ? theme.accent.opacity(0.9) : active ? theme.accent.opacity(0.45) : Color.white.opacity(shelf ? 0 : 0.15))
             if case .slider(let s) = zone.kind {
                 let level = levels[s] ?? 0
-                Self.blue.opacity(0.5).frame(height: zone.frame.height * level).clipShape(shape)
+                (theme == .classic ? Self.blue : theme.accent).opacity(0.5).frame(height: zone.frame.height * level).clipShape(shape)
                     .animation(still ? nil : .linear(duration: 0.08), value: level)   // evens out the touch frames
                 VStack(spacing: 6) {
                     Image(systemName: zone.symbol).font(.system(size: 26)).frame(width: 32, height: 32)
@@ -264,7 +267,7 @@ struct ZoneView: View {
             }
         }
         // The shelf has no pad behind it: its tiles take the pad's own dark fill, as in Figma.
-        .background(shelf ? Color.black.opacity(Store.shared.config.opacity) : .clear, in: shape)
+        .background(shelf ? theme.surface.opacity(Store.shared.config.opacity) : .clear, in: shape)
         .foregroundStyle(.white)
         .scaleEffect(clicked && !still ? 0.96 : 1)
         .animation(still ? nil : .smooth(duration: clicked ? 0.09 : 0.16), value: clicked)
@@ -391,4 +394,28 @@ final class Overlay {
     }
 
     func hide() { panel.orderOut(nil); state.shown = false }
+}
+
+enum PadTheme: String, CaseIterable {
+    case classic, ocean, forest, plum, ember
+
+    var surface: Color {
+        switch self {
+        case .classic: .black
+        case .ocean: Color(red: 0.02, green: 0.12, blue: 0.25)
+        case .forest: Color(red: 0.02, green: 0.18, blue: 0.14)
+        case .plum: Color(red: 0.19, green: 0.07, blue: 0.26)
+        case .ember: Color(red: 0.25, green: 0.09, blue: 0.05)
+        }
+    }
+
+    var accent: Color {
+        switch self {
+        case .classic: .accentColor
+        case .ocean: Color(red: 0.12, green: 0.63, blue: 0.94)
+        case .forest: Color(red: 0.12, green: 0.72, blue: 0.51)
+        case .plum: Color(red: 0.72, green: 0.44, blue: 0.96)
+        case .ember: Color(red: 0.97, green: 0.45, blue: 0.18)
+        }
+    }
 }
