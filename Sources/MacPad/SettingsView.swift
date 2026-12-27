@@ -33,7 +33,6 @@ struct UsageSwitch {
 struct GeneralTab: View {
     @Bindable var store: Store
     let usage: UsageSwitch?
-    @AppStorage("padTheme") private var theme = PadTheme.classic
     @AppStorage("mascot") private var mascot = Mascot.cat
     @State private var login = false
     @State private var sharing = false
@@ -48,11 +47,6 @@ struct GeneralTab: View {
                 note("Hold to show the pad. Double-tap to lock it on, double-tap again to release. A locked pad can be clicked and dragged with the pointer.")
             }
             Section("Appearance") {
-                Picker("Theme", selection: $theme) {
-                    ForEach(PadTheme.allCases, id: \.self) { option in
-                        Text(option.rawValue.capitalized).tag(option)
-                    }
-                }
                 Picker("Mascot", selection: $mascot) { ForEach(Mascot.allCases, id: \.self) { Text($0.title) } }
                 Picker("Placement", selection: $store.config.placement) { ForEach(Config.Placement.allCases, id: \.self) { Text($0.rawValue.capitalized) } }.pickerStyle(.segmented)
                 percentSlider("Size", $store.config.scale, 0.6...1.6)
