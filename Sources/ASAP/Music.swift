@@ -1,8 +1,7 @@
 import AppKit
 import SwiftUI
 
-/// The music cards: what Spotify plays, with the covers around it. Spotify is driven by AppleScript,
-/// which needs no account; the covers of the coming songs need the Web API (SpotifyWeb).
+/// Follow macOS Now Playing, retaining the native Spotify integration as a fallback.
 @Observable final class Music {
     private(set) var reel = Reel()
     private(set) var playing = false
@@ -24,11 +23,62 @@ import SwiftUI
 
     private static let spotify = "com.spotify.client"
 
+    private var system: NowPlaying?
+    private var source: String?
+    private var artwork: [String: NSImage] = [:]
+    private var lastArtwork: Data?
+
+    func image(at offset: Int) -> NSImage? {
+        guard let t = reel[offset] else { return nil }
+        return artwork[t.id] ?? t.art.flatMap { covers[$0] }
+    }
+
+    private func update(_ item: PlaybackEvent.Item?) {
+        if item == nil { system = nil }
+        guard let item, let track = item.track else {
+            sounding = false
+            playing = false
+            source = nil
+            reel = Reel()
+            artwork.removeAll()
+            lastArtwork = nil
+            skip = (0, false)
+            problem = "Nothing playing"
+            if system == nil && open && running { connect() }
+            return
+        }
+        if item.bundleIdentifier != source {
+            source = item.bundleIdentifier
+            reel = Reel()
+            seeded = false
+            artwork.removeAll()
+            lastArtwork = nil
+            skip = (0, false)
+        }
+        problem = nil
+        playing = item.playing ?? false
+        sounding = playing
+        let changed = reel.current?.id != track.id
+        if changed || lastArtwork != item.artworkData {
+            lastArtwork = item.artworkData
+            if let data = item.artworkData, let image = NSImage(data: data) { artwork[track.id] = image }
+        }
+        guard changed else { return }
+        withAnimation(NSWorkspace.shared.accessibilityDisplayShouldReduceMotion ? nil : .smooth(duration: 0.3)) {
+            reel.move(to: track, skipped: skip.way)
+        }
+        skip = (0, false)
+        let visible = Set((-3...3).compactMap { reel[$0]?.id })
+        artwork = artwork.filter { visible.contains($0.key) }
+        if open && source == Self.spotify { fetchQueue(track) }
+    }
+
     init() {
+        system = NowPlaying { [weak self] in self?.update($0) }
         // Songs changed from anywhere else, noted with the cards closed too, so the songs before are there on opening.
         DistributedNotificationCenter.default().addObserver(forName: .init("com.spotify.client.PlaybackStateChanged"), object: nil, queue: .main) { [weak self] note in
             // "Stopped" also comes as Spotify quits, and talking to it then would launch it again.
-            guard let self else { return }
+            guard let self, self.system == nil else { return }
             let player = note.userInfo?["Player State"] as? String
             sounding = player == "Playing"
             guard player != "Stopped", Date() > quiet else { return }
@@ -42,10 +92,13 @@ import SwiftUI
         seeded = false
         show()
         tries = 0
-        if running { connect() } else { launch() }
+        if system != nil {
+            if source == Self.spotify, let track = reel.current { fetchQueue(track) }
+        } else if running { connect() }
+        else { problem = "Install media-control for song info" }
     }
 
-    var running: Bool { !NSRunningApplication.runningApplications(withBundleIdentifier: Music.spotify).isEmpty }
+    var running: Bool { system != nil ? reel.current != nil : !NSRunningApplication.runningApplications(withBundleIdentifier: Music.spotify).isEmpty }
 
     private func connect() {
         problem = allowed ? nil : "Connecting to Spotify…"
@@ -54,28 +107,11 @@ import SwiftUI
         authorize()
     }
 
-    /// Opens Spotify behind whatever is in front, without showing its window.
-    private func launch() {
-        guard let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: Music.spotify) else { problem = "Spotify is not installed"; return }
-        problem = "Opening Spotify…"
-        let quietly = NSWorkspace.OpenConfiguration()
-        quietly.activates = false
-        quietly.hides = true
-        quietly.addsToRecentItems = false
-        NSWorkspace.shared.openApplication(at: url, configuration: quietly) { [weak self] app, _ in
-            DispatchQueue.main.asyncAfter(deadline: .now() + 2) {   // it takes a moment before it answers
-                guard let self, self.open else { return }
-                guard app != nil else { self.problem = "Couldn’t open Spotify"; return }
-                self.tries = 5
-                self.queued = "play"   // opening it from the pad means "play something"
-                self.connect()
-            }
-        }
-    }
-
-    /// Play, pause and skip for Spotify itself while it runs: the media keys go to whatever played last.
-    /// False: leave it to them. Never waits for a permission question, which would stall the trackpad.
     func control(_ action: ActionSpec) -> Bool {
+        if system != nil {
+            if action == .playPause { playPause() } else { step(action == .next ? 1 : -1) }
+            return true
+        }
         guard running else { return false }
         let command = switch action {
         case .next: "next track"
@@ -150,7 +186,18 @@ import SwiftUI
     }
 
     /// One song on (1) or back (-1).
+    func finishScrub() {
+        if let system { system.send("play") }
+        else if allowed && running && !playing { tell("play") }
+    }
+
     func step(_ d: Int) {
+        if let system {
+            skip = (d, false)
+            system.send(d > 0 ? "next-track" : "previous-track")
+            return
+        }
+        if !running { Actions.perform(d > 0 ? .next : .previous); return }
         guard open, problem == nil else { return }
         // "previous track" alone restarts a song that is under way.
         tell(d > 0 ? "next track" : "set player position to 0\nprevious track")
@@ -164,6 +211,8 @@ import SwiftUI
     }
 
     func playPause() {
+        if let system { system.send("toggle-play-pause"); return }
+        if !running { Actions.perform(.playPause); return }
         guard open, problem == nil else { return }
         tell("playpause")
         playing.toggle()
@@ -198,11 +247,20 @@ import SwiftUI
         withAnimation(.snappy) { reel.move(to: track, skipped: skip.way, guessed: skip.guessed) }
         skip = (0, false)
         guard open else { return }
+        fetchQueue(track)
+    }
+
+    private func fetchQueue(_ track: Track) {
         loadCovers()
         Task { @MainActor in
             guard SpotifyWeb.shared.connected else { return }
             do {
-                if !seeded { seeded = true; reel.seed(try await SpotifyWeb.shared.recent()) }
+                if !seeded {
+                    seeded = true
+                    let recent = try await SpotifyWeb.shared.recent()
+                    guard reel.current?.id == track.id else { return }
+                    reel.seed(recent)
+                }
                 let queue = try await SpotifyWeb.shared.queue(current: track)
                 // Spotify moved on while we asked: the queue belongs to another song.
                 if let queue, reel.current?.id == track.id { reel.next = queue }
@@ -243,40 +301,102 @@ struct MusicView: View {
     }
 
     private var pill: some View {
-        HStack(spacing: 12) {
-            if let problem = music.problem {
-                Text(problem).multilineTextAlignment(.center)
-            } else if let t = music.reel.current {
-                (Text(t.title) + Text("  .  \(t.artist)").foregroundColor(Color(white: 0.48))).lineLimit(1)
-                Button { music.playPause() } label: { Image(systemName: music.playing ? "pause.fill" : "play.fill").frame(width: 20, height: 20) }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel(music.playing ? "Pause" : "Play")
+        HStack(spacing: 8) {
+            if let t = music.reel.current, music.problem == nil {
+                SongTicker(track: t, playing: music.playing).id(t.id)
+            } else {
+                Text(music.problem ?? "Nothing playing").font(.system(size: 13)).lineLimit(2)
+                    .frame(width: 242, alignment: .leading)
             }
+            Divider().frame(height: 16).overlay(.white.opacity(0.25))
+            transport("backward.fill", "Previous") { music.step(-1) }
+            transport(music.playing ? "pause.fill" : "play.fill", music.playing ? "Pause" : "Play") { music.playPause() }
+            transport("forward.fill", "Next") { music.step(1) }
         }
-        .font(.system(size: 16))
+        .font(.system(size: 15, weight: .medium))
         .foregroundStyle(.white)
         .padding(.horizontal, 12).padding(.vertical, 8)
         .background(.black, in: Capsule())
         .frame(maxWidth: 416)
     }
 
+    private func transport(_ symbol: String, _ label: String, _ action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Image(systemName: symbol).frame(width: 26, height: 26).contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(label)
+    }
+
     private func card(_ offset: Int) -> some View {
         let side = Double(offset.signum()), far = Double(abs(offset))
         return ZStack {
-            if let url = music.reel[offset]?.art, let image = music.covers[url] {
+            if let image = music.image(at: offset) {
                 Image(nsImage: image).resizable().scaledToFill()
             } else {
-                // Black with a little white light, and no icon: reads as a cover, not a gap.
-                LinearGradient(colors: [Color(white: 0.17), Color(white: 0.05)], startPoint: .topLeading, endPoint: .bottomTrailing)
-                    .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(.white.opacity(0.14)))
+                LinearGradient(colors: [Color(white: 0.21), Color(white: 0.055)], startPoint: .topLeading, endPoint: .bottomTrailing)
+                if let t = music.reel[offset] {
+                    VStack(spacing: 10) {
+                        Image(systemName: "music.note").font(.title)
+                        Text(t.title).font(.headline).multilineTextAlignment(.center).lineLimit(3)
+                        Text(t.artist).font(.caption).opacity(0.72).lineLimit(1)
+                    }.foregroundStyle(.white).padding(10)
+                } else {
+                    Image(systemName: offset == 0 ? "music.note" : offset < 0 ? "backward.fill" : "forward.fill")
+                        .font(.title).foregroundStyle(.white.opacity(0.45))
+                }
             }
         }
         .frame(width: 154, height: 154)
         .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(.white.opacity(0.14)))
+        .onTapGesture { if offset == 0 { music.playPause() } else { music.step(offset.signum()) } }
         .brightness(-0.08 * far)
         .rotation3DEffect(.degrees(-62 * side), axis: (x: 0, y: 1, z: 0), perspective: 0.35)
         .scaleEffect(offset == 0 ? 1 : 0.92 - 0.05 * far)
         .offset(x: offset == 0 ? 0 : side * (68 + 37 * far))
         .zIndex(-far)
+    }
+}
+
+private struct SongTicker: View {
+    let track: Track
+    let playing: Bool
+    @Environment(\.accessibilityReduceMotion) private var still
+    @State private var accumulated: TimeInterval = 0
+    @State private var start = Date()
+    @State private var width: CGFloat = 0
+
+    private var label: Text {
+        Text(track.title) + Text(track.artist.isEmpty ? "" : "  ·  " + track.artist).foregroundColor(.white.opacity(0.68))
+    }
+
+    var body: some View {
+        let moving = playing && !still
+        TimelineView(.animation(minimumInterval: 1.0 / 30, paused: !moving)) { tick in
+            let elapsed = accumulated + (moving ? max(0, tick.date.timeIntervalSince(start)) : 0)
+            let period = max(width + 36, 242)
+            let shift = (CGFloat(elapsed) * 28).truncatingRemainder(dividingBy: period)
+            if still {
+                label.lineLimit(1)
+            } else {
+                HStack(spacing: 0) {
+                    label.fixedSize().background(GeometryReader { proxy in
+                        Color.clear.onAppear { width = proxy.size.width }
+                    }).frame(width: period, alignment: .leading)
+                    label.fixedSize()
+                }
+                .fixedSize()
+                .offset(x: -shift)
+            }
+        }
+        .frame(width: 242, height: 24, alignment: .leading)
+        .clipped()
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(label)
+        .onChange(of: moving) { _, value in
+            if value { start = Date() }
+            else { accumulated += max(0, Date().timeIntervalSince(start)) }
+        }
     }
 }

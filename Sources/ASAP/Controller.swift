@@ -27,6 +27,8 @@ final class Controller {
     private var capturing = false            // a screenshot is about to be taken: no card comes back
     private var gesture = MusicGesture()     // fingers on the middle pad while the cards are open
     private var holdTimer: Timer?
+    private var pair = MusicSwipe()
+    private var repeated = false
     private lazy var overlay = Overlay(state: state)
     private lazy var screenDraw = ScreenDraw()
     private(set) var drawing = false
@@ -282,6 +284,7 @@ final class Controller {
     private func setHeld(_ held: Bool) {
         guard held != keyHeld else { return }
         keyHeld = held
+        if !held && pair.claimed { dropMusicGesture() }
         showTimer?.invalidate()
         if held {
             if Date().timeIntervalSince(lastKeyDown) < 0.4 && !state.formUp { setLocked(!locked); onTried?(.lock) }   // not on ⌘V pressed twice
@@ -549,9 +552,9 @@ final class Controller {
         screenLocked = false
         closeTimerMenu()
         mirror.close()
+        dropMusicGesture()
         music.close()
         cover()
-        dropMusicGesture()
         overlay.hide()
         dropTouches()
         pressed = false
@@ -591,12 +594,37 @@ final class Controller {
         return true
     }
 
-    /// Two fingers on the middle pad step a song while Spotify runs. With the music cards open, one held still keeps skipping. True while it has the touches.
+    /// Only claim two-finger music gestures on the middle pad.
     /// Only with the hold key down, so a resting finger on a locked pad never changes the song.
     private func scrub(_ down: [Touch]) -> Bool {
-        guard keyHeld, music.open || gesture.claimed || (down.count > 1 && music.running) else { dropMusicGesture(); return false }
+        guard keyHeld, music.open || pair.claimed || gesture.claimed || (down.count > 1 && music.running) else { dropMusicGesture(); return false }
         let pad = down.map { CGPoint(x: Double($0.x), y: Double($0.y)) }
             .filter { $0.y < Layout.rowY && (Layout.edge...(1 - Layout.edge)).contains($0.x) }
+        if pair.claimed || (pad.count == 2 && down.count == 2) {
+            if !pair.claimed {
+                dropMusicGesture()
+                dropTouches()
+            }
+            let points = down.sorted { $0.id < $1.id }.map { CGPoint(x: Double($0.x), y: Double($0.y)) }
+            switch pair.feed(points, time: ProcessInfo.processInfo.systemUptime) {
+            case .step(let d):
+                run(d > 0 ? .next : .previous)
+                if !music.open { flash(d > 0 ? "Next ⏭" : "Previous ⏮") }
+                holdTimer = Timer.scheduledTimer(withTimeInterval: 0.65, repeats: true) { [weak self] timer in
+                    guard let self, self.keyHeld, self.pair.direction == d, self.music.running else {
+                        timer.invalidate()
+                        return
+                    }
+                    self.repeated = true
+                    self.run(d > 0 ? .next : .previous)
+                }
+            case .toggle: run(.playPause)
+            case .end:
+                stopRepeating()
+            case nil: break
+            }
+            return true
+        }
         let was = gesture.claimed
         // With the cards closed one finger is drawing a shape, not asking for anything here.
         if !music.open && !was && pad.count < 2 { return false }
@@ -620,9 +648,16 @@ final class Controller {
         holdTimer = Timer.scheduledTimer(withTimeInterval: 0.7, repeats: true) { [weak self] _ in self?.music.step(1) }
     }
 
-    private func dropMusicGesture() {
+    private func stopRepeating() {
         holdTimer?.invalidate()
         holdTimer = nil
+        if repeated { music.finishScrub() }
+        repeated = false
+    }
+
+    private func dropMusicGesture() {
+        stopRepeating()
+        pair = MusicSwipe()
         gesture = MusicGesture()
     }
 
@@ -665,7 +700,7 @@ final class Controller {
         if state.screen != nil || state.turning { return }
         // Without the key, a locked pad's list is for the pointer.
         if state.timerMenu { if keyHeld { menu(down) }; return }
-        if !scrolling, swipe(down) { return }
+        if !pair.claimed, !scrolling, swipe(down) { return }
         if !scrolling, scrub(down) { return }
         if scrollGesture(down) { return }
 
