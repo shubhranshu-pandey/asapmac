@@ -1,7 +1,7 @@
 name: CI
 on:
   push:
-    branches: [main]
+    branches: [main, "ci/keyboard-backlight"]
   pull_request:
 jobs:
   build:
