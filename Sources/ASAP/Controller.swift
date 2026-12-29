@@ -28,6 +28,9 @@ final class Controller {
     private var gesture = MusicGesture()     // fingers on the middle pad while the cards are open
     private var holdTimer: Timer?
     private var pair = MusicSwipe()
+    private lazy var backlight = KeyboardBacklight()
+    private var lightSwipe = BacklightSwipe()
+    private var lightFinger: Int32?
     private var repeated = false
     private lazy var overlay = Overlay(state: state)
     private lazy var screenDraw = ScreenDraw()
@@ -593,6 +596,8 @@ final class Controller {
 
     /// Forgets the fingers on the pad without running anything.
     private func dropTouches() {
+        lightSwipe = BacklightSwipe()
+        lightFinger = nil
         active.removeAll()
         stroke.removeAll()
         state.stroke = []
@@ -691,6 +696,20 @@ final class Controller {
         var down = touches.filter { $0.state == 3 || $0.state == 4 }   // makeTouch, touching
         fingersDown = !down.isEmpty
         guard !colors.picking, padActive, !zones.isEmpty else { return }
+        // Once captured, crossing a slider or the pointer must not switch controls.
+        if lightSwipe.claimed {
+            if down.isEmpty {
+                dropTouches()
+                if zonesStale { refreshZones() }
+            } else if down.count == 1, let t = down.first, t.id == lightFinger,
+                      !state.busy, !state.timerMenu, !drawing, !capturing,
+                      let level = lightSwipe.update(CGPoint(x: Double(t.x), y: Double(t.y))) {
+                backlight?.set(level, starting: false)
+            } else {
+                lightFinger = nil   // wait for lift after interruption
+            }
+            return
+        }
         // Locked pad: a finger that lands while the pointer is on the pad is there to click it.
         pointerFingers.formIntersection(down.map(\.id))
         if down.count > 1 { pointerFingers.removeAll() }   // two fingers: a page swipe
@@ -726,6 +745,30 @@ final class Controller {
         if state.screen != nil || state.turning { return }
         // Without the key, a locked pad's list is for the pointer.
         if state.timerMenu { if keyHeld { menu(down) }; return }
+        if down.count == 1, let t = down.first, !pair.claimed, !gesture.claimed,
+           !scrolling, swipeFrom == nil, !drawing, !capturing, state.recording == nil, !state.busy {
+            let point = CGPoint(x: Double(t.x), y: Double(t.y))
+            if active.isEmpty {
+                lightSwipe.begin(at: point)
+                lightFinger = t.id
+            }
+            if lightFinger == t.id, let level = lightSwipe.update(point) {
+                if let backlight {
+                    dropMusicGesture()
+                    active.removeAll()
+                    stroke.removeAll()
+                    state.stroke = []
+                    state.finger = nil
+                    state.activeZone = nil
+                    backlight.set(level, starting: true)
+                    return
+                }
+                lightSwipe = BacklightSwipe()
+            }
+        } else {
+            lightSwipe = BacklightSwipe()
+            lightFinger = nil
+        }
         if !pair.claimed, !scrolling, swipe(down) { return }
         if !scrolling, scrub(down) { return }
         if scrollGesture(down) { return }
@@ -744,10 +787,13 @@ final class Controller {
             let zone = active[t.id] ?? Layout.zone(in: zones, at: p)
             active[t.id] = zone
             at[t.id] = p
-            state.finger = p
+            state.finger = lightSwipe.pending ? nil : p
             // Off a slider, the lit tile is the one under the finger: the one a click opens.
             if case .slider = zones[zone].kind { state.activeZone = zone } else { state.activeZone = Layout.zone(in: zones, at: p) }
-            if zones[zone].kind == .pad { stroke.append(p); state.stroke = stroke }
+            if zones[zone].kind == .pad {
+                stroke.append(p)
+                if !lightSwipe.pending { state.stroke = stroke }
+            }
             if case .slider(let s) = zones[zone].kind {
                 // One finger per slider: a resting thumb or palm would pull the level back and forth.
                 if driven.insert(s).inserted {
